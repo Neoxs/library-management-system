@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io/ioutil"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -21,8 +23,15 @@ type Book struct {
 
 type Library struct {
 	Books  []Book            `json:"books"`
-	Users  map[string]string `json:"users"` // username -> full name
+	Users  map[string]string `json:"users"`
 	NextID int               `json:"next_id"`
+	mutex  sync.RWMutex      // For concurrent access
+}
+
+type ImportResult struct {
+	Success bool
+	Message string
+	Book    Book
 }
 
 func (b *Book) CheckOut(username string) error {
@@ -54,11 +63,204 @@ func (b Book) Status() string {
 	return fmt.Sprintf("Checked out by %s", b.BorrowedBy)
 }
 
+func (l *Library) importBooksFromFiles(reader *bufio.Reader) error {
+	fmt.Print("Enter directory path containing book files (JSON): ")
+	dirPath, err := reader.ReadString('\n')
+	if err != nil {
+		return err
+	}
+	dirPath = strings.TrimSpace(dirPath)
+
+	// Find all JSON files
+	files, err := filepath.Glob(filepath.Join(dirPath, "*.json"))
+	if err != nil {
+		return err
+	}
+
+	if len(files) == 0 {
+		return fmt.Errorf("no JSON files found in directory")
+	}
+
+	fmt.Printf("Found %d files. Importing concurrently...\n", len(files))
+
+	// Channel to receive results
+	resultChan := make(chan ImportResult, len(files))
+
+	// Process files concurrently
+	for _, file := range files {
+		go l.importSingleBook(file, resultChan)
+	}
+
+	// Collect results
+	successCount := 0
+	for i := 0; i < len(files); i++ {
+		result := <-resultChan
+		fmt.Printf("- %s\n", result.Message)
+		if result.Success {
+			successCount++
+		}
+	}
+
+	fmt.Printf("\nImport complete! Successfully imported %d out of %d books.\n",
+		successCount, len(files))
+
+	return nil
+}
+
+func (l *Library) importSingleBook(filename string, resultChan chan<- ImportResult) {
+	// Simulate some processing time
+	time.Sleep(time.Millisecond * 100)
+
+	data, err := ioutil.ReadFile(filename)
+	if err != nil {
+		resultChan <- ImportResult{
+			Success: false,
+			Message: fmt.Sprintf("Error reading %s: %v", filepath.Base(filename), err),
+		}
+		return
+	}
+
+	var book Book
+	err = json.Unmarshal(data, &book)
+	if err != nil {
+		resultChan <- ImportResult{
+			Success: false,
+			Message: fmt.Sprintf("Error parsing %s: %v", filepath.Base(filename), err),
+		}
+		return
+	}
+
+	// Thread-safe addition to library
+	l.mutex.Lock()
+	book.ID = l.NextID
+	l.NextID++
+	book.Available = true
+	l.Books = append(l.Books, book)
+	l.mutex.Unlock()
+
+	resultChan <- ImportResult{
+		Success: true,
+		Message: fmt.Sprintf("Imported: %s by %s from %s",
+			book.Title, book.Author, filepath.Base(filename)),
+		Book: book,
+	}
+}
+
+func (l *Library) generateReports(reader *bufio.Reader) error {
+	fmt.Println("Generating reports concurrently...")
+
+	// Channel to coordinate goroutines
+	done := make(chan bool, 3)
+
+	// Generate different reports concurrently
+	go l.generateInventoryReport(done)
+	go l.generateUserActivityReport(done)
+	go l.generateOverdueReport(done)
+
+	// Wait for all reports to complete
+	for i := 0; i < 3; i++ {
+		<-done
+	}
+
+	fmt.Println("All reports generated successfully!")
+	return nil
+}
+
+func (l *Library) generateInventoryReport(done chan<- bool) {
+	l.mutex.RLock()
+	defer l.mutex.RUnlock()
+
+	// Simulate report generation time
+	time.Sleep(time.Second * 1)
+
+	available := 0
+	checkedOut := 0
+
+	for _, book := range l.Books {
+		if book.Available {
+			available++
+		} else {
+			checkedOut++
+		}
+	}
+
+	report := fmt.Sprintf(`
+=== INVENTORY REPORT ===
+Total Books: %d
+Available: %d
+Checked Out: %d
+Generated at: %s
+`, len(l.Books), available, checkedOut, time.Now().Format("2006-01-02 15:04:05"))
+
+	ioutil.WriteFile("inventory_report.txt", []byte(report), 0644)
+	fmt.Println("✓ Inventory report saved to inventory_report.txt")
+	done <- true
+}
+
+func (l *Library) generateUserActivityReport(done chan<- bool) {
+	l.mutex.RLock()
+	defer l.mutex.RUnlock()
+
+	time.Sleep(time.Millisecond * 800)
+
+	userActivity := make(map[string]int)
+	for _, book := range l.Books {
+		if !book.Available {
+			userActivity[book.BorrowedBy]++
+		}
+	}
+
+	report := "=== USER ACTIVITY REPORT ===\n"
+	for username, count := range userActivity {
+		if fullName, exists := l.Users[username]; exists {
+			report += fmt.Sprintf("%s (%s): %d books borrowed\n",
+				fullName, username, count)
+		}
+	}
+	report += fmt.Sprintf("Generated at: %s\n",
+		time.Now().Format("2006-01-02 15:04:05"))
+
+	ioutil.WriteFile("user_activity_report.txt", []byte(report), 0644)
+	fmt.Println("✓ User activity report saved to user_activity_report.txt")
+	done <- true
+}
+
+func (l *Library) generateOverdueReport(done chan<- bool) {
+	l.mutex.RLock()
+	defer l.mutex.RUnlock()
+
+	time.Sleep(time.Millisecond * 600)
+
+	report := "=== OVERDUE BOOKS REPORT ===\n"
+	overdueCount := 0
+
+	for _, book := range l.Books {
+		if !book.Available {
+			daysBorrowed := int(time.Since(book.BorrowedAt).Hours() / 24)
+			if daysBorrowed > 14 { // Consider overdue after 14 days
+				report += fmt.Sprintf("%s by %s - borrowed by %s (%d days ago)\n",
+					book.Title, book.Author, book.BorrowedBy, daysBorrowed)
+				overdueCount++
+			}
+		}
+	}
+
+	if overdueCount == 0 {
+		report += "No overdue books found.\n"
+	}
+
+	report += fmt.Sprintf("Generated at: %s\n",
+		time.Now().Format("2006-01-02 15:04:05"))
+
+	ioutil.WriteFile("overdue_report.txt", []byte(report), 0644)
+	fmt.Println("✓ Overdue report saved to overdue_report.txt")
+	done <- true
+}
+
 func main() {
 	library, err := loadLibrary()
 	if err != nil {
 		fmt.Printf("Error loading library: %v\n", err)
-		// Initialize empty library
 		library = &Library{
 			Books:  []Book{},
 			Users:  make(map[string]string),
@@ -66,7 +268,6 @@ func main() {
 		}
 	}
 
-	// Add some default users if none exist
 	if len(library.Users) == 0 {
 		library.Users["alice"] = "Alice Johnson"
 		library.Users["bob"] = "Bob Smith"
@@ -76,7 +277,7 @@ func main() {
 	reader := bufio.NewReader(os.Stdin)
 
 	for {
-		fmt.Println("\n=== Library Manager ===")
+		fmt.Println("\n=== Advanced Library Manager ===")
 		fmt.Println("1. List all books")
 		fmt.Println("2. Search books")
 		fmt.Println("3. Check out book")
@@ -84,7 +285,9 @@ func main() {
 		fmt.Println("5. Add new book")
 		fmt.Println("6. Add new user")
 		fmt.Println("7. List users")
-		fmt.Println("8. Save and exit")
+		fmt.Println("8. Import books from files (concurrent)")
+		fmt.Println("9. Generate reports (concurrent)")
+		fmt.Println("10. Save and exit")
 		fmt.Print("Choose option: ")
 
 		input, err := reader.ReadString('\n')
@@ -121,6 +324,14 @@ func main() {
 		case "7":
 			library.listUsers()
 		case "8":
+			if err := library.importBooksFromFiles(reader); err != nil {
+				fmt.Printf("Import error: %v\n", err)
+			}
+		case "9":
+			if err := library.generateReports(reader); err != nil {
+				fmt.Printf("Report error: %v\n", err)
+			}
+		case "10":
 			if err := library.save(); err != nil {
 				fmt.Printf("Error saving library: %v\n", err)
 			} else {
